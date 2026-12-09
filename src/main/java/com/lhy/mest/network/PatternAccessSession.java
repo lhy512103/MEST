@@ -467,17 +467,20 @@ public final class PatternAccessSession {
             return;
         }
 
-        var changed = new Int2ObjectArrayMap<ItemStack>();
+        Int2ObjectArrayMap<ItemStack> changed = null;
         for (int slot = 0; slot < tracker.snapshot.length; slot++) {
             var current = tracker.inventory.getStackInSlot(slot);
             if (!ItemStack.matches(current, tracker.snapshot[slot])) {
                 // One defensive copy is enough: chunk() copies again before queueing the packet.
                 var copy = current.copy();
                 tracker.snapshot[slot] = copy;
+                if (changed == null) {
+                    changed = new Int2ObjectArrayMap<>();
+                }
                 changed.put(slot, copy);
             }
         }
-        if (!changed.isEmpty()) {
+        if (changed != null) {
             tracker.bumpRevision();
             queueDelta(tracker, changed);
         }
@@ -556,31 +559,41 @@ public final class PatternAccessSession {
     }
 
     private List<Int2ObjectMap<ItemStack>> chunk(Int2ObjectMap<ItemStack> source) {
-        return PatternAccessChunkPlanner.chunk(
-                source,
-                PatternProviderListPacket.MAX_SLOTS_PER_PACKET,
-                MAX_CHUNK_PAYLOAD_BYTES,
-                this::estimateEncodedSize,
-                ItemStack::copy);
+        if (source.isEmpty()) {
+            return PatternAccessChunkPlanner.chunk(
+                    source,
+                    PatternProviderListPacket.MAX_SLOTS_PER_PACKET,
+                    MAX_CHUNK_PAYLOAD_BYTES,
+                    stack -> 0,
+                    ItemStack::copy);
+        }
+        var registryAccess = menu.getPlayer().registryAccess();
+        var raw = Unpooled.buffer();
+        try {
+            var scratch = new RegistryFriendlyByteBuf(raw, registryAccess, ConnectionType.NEOFORGE);
+            return PatternAccessChunkPlanner.chunk(
+                    source,
+                    PatternProviderListPacket.MAX_SLOTS_PER_PACKET,
+                    MAX_CHUNK_PAYLOAD_BYTES,
+                    stack -> estimateEncodedSize(scratch, stack),
+                    ItemStack::copy);
+        } finally {
+            raw.release();
+        }
     }
 
     /**
      * Measures the actual serialized size of one stack so chunks stay well below Minecraft's 1 MiB
      * clientbound custom-payload limit even for patterns with multi-KiB NBT.
      */
-    private int estimateEncodedSize(ItemStack stack) {
-        var buf = new RegistryFriendlyByteBuf(
-                Unpooled.buffer(),
-                menu.getPlayer().registryAccess(),
-                ConnectionType.NEOFORGE);
+    private static int estimateEncodedSize(RegistryFriendlyByteBuf buf, ItemStack stack) {
+        buf.clear();
         try {
             ItemStack.OPTIONAL_STREAM_CODEC.encode(buf, stack);
             return buf.readableBytes();
         } catch (RuntimeException exception) {
             // Force this stack into a chunk of its own if it cannot be measured.
             return MAX_CHUNK_PAYLOAD_BYTES;
-        } finally {
-            buf.release();
         }
     }
 
